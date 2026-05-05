@@ -173,8 +173,11 @@ getSchemaData(Archive *fout, int *numTablesPtr)
 	pg_log_info("reading user-defined foreign servers");
 	getForeignServers(fout);
 
-	pg_log_info("reading default privileges");
-	getDefaultACLs(fout);
+	if (!fout->dopt->self_contained_schema)
+	{
+		pg_log_info("reading default privileges");
+		getDefaultACLs(fout);
+	}
 
 	pg_log_info("reading user-defined collations");
 	getCollations(fout);

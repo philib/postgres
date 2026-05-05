@@ -412,6 +412,8 @@ static void setupDumpWorker(Archive *AH);
 static TableInfo *getRootTableInfo(const TableInfo *tbinfo);
 static bool forcePartitionRootLoad(const TableInfo *tbinfo);
 static void read_dump_filters(const char *filename, DumpOptions *dopt);
+static void appendSelfContainedNamespaceFilter(PQExpBuffer query,
+											   const char *namespace_col);
 
 
 int
@@ -535,6 +537,7 @@ main(int argc, char **argv)
 		{"exclude-extension", required_argument, NULL, 17},
 		{"sequence-data", no_argument, &dopt.sequence_data, 1},
 		{"restrict-key", required_argument, NULL, 25},
+		{"self-contained-schema", no_argument, &dopt.self_contained_schema, 1},
 
 		{NULL, 0, NULL, 0}
 	};
@@ -859,6 +862,18 @@ main(int argc, char **argv)
 	/* --clean is incompatible with --data-only */
 	check_mut_excl_opts(dopt.outputClean, "-c/--clean",
 						data_only, "-a/--data-only");
+
+	if (dopt.self_contained_schema && schema_include_patterns.head == NULL)
+		pg_fatal("option %s requires option %s",
+				 "--self-contained-schema", "-n/--schema");
+	if (dopt.self_contained_schema)
+	{
+		dopt.aclsSkip = true;
+		dopt.no_comments = true;
+		dopt.no_publications = true;
+		dopt.no_security_labels = true;
+		dopt.no_subscriptions = true;
+	}
 
 	if (dopt.if_exists && !dopt.outputClean)
 		pg_fatal("option %s requires option %s",
@@ -1286,6 +1301,24 @@ main(int argc, char **argv)
 	exit_nicely(0);
 }
 
+static void
+appendSelfContainedNamespaceFilter(PQExpBuffer query, const char *namespace_col)
+{
+	SimpleOidListCell *cell;
+
+	if (!schema_include_oids.head)
+		return;
+
+	appendPQExpBuffer(query, " AND %s = ANY ('{", namespace_col);
+	for (cell = schema_include_oids.head; cell; cell = cell->next)
+	{
+		if (cell != schema_include_oids.head)
+			appendPQExpBufferChar(query, ',');
+		appendPQExpBuffer(query, "%u", cell->val);
+	}
+	appendPQExpBufferStr(query, "}'::pg_catalog.oid[])");
+}
+
 
 static void
 help(const char *progname)
@@ -1368,6 +1401,8 @@ help(const char *progname)
 	printf(_("  --rows-per-insert=NROWS      number of rows per INSERT; implies --inserts\n"));
 	printf(_("  --section=SECTION            dump named section (pre-data, data, or post-data)\n"));
 	printf(_("  --sequence-data              include sequence data in dump\n"));
+	printf(_("  --self-contained-schema      optimize --schema dumps by assuming selected\n"
+			 "                               schemas have no external user-object dependencies\n"));
 	printf(_("  --serializable-deferrable    wait until the dump can run without anomalies\n"));
 	printf(_("  --snapshot=SNAPSHOT          use given snapshot for the dump\n"));
 	printf(_("  --statistics                 dump the statistics\n"));
@@ -6289,6 +6324,7 @@ cleanup:
 void
 getTypes(Archive *fout)
 {
+	DumpOptions *dopt = fout->dopt;
 	PGresult   *res;
 	int			ntups;
 	int			i;
@@ -6336,6 +6372,12 @@ getTypes(Archive *fout)
 						 "typname[0] = '_' AND typelem != 0 AND "
 						 "(SELECT typarray FROM pg_type te WHERE oid = pg_type.typelem) = oid AS isarray "
 						 "FROM pg_type");
+	if (dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query, " WHERE typnamespace = 'pg_catalog'::pg_catalog.regnamespace OR (true");
+		appendSelfContainedNamespaceFilter(query, "typnamespace");
+		appendPQExpBufferChar(query, ')');
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6484,7 +6526,9 @@ getOperators(Archive *fout)
 						 "oprleft, "
 						 "oprright, "
 						 "oprcode::oid AS oprcode "
-						 "FROM pg_operator");
+						 "FROM pg_operator WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "oprnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6557,6 +6601,12 @@ getCollations(Archive *fout)
 						 "collowner, "
 						 "collencoding "
 						 "FROM pg_collation");
+	if (fout->dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query, " WHERE collnamespace = 'pg_catalog'::pg_catalog.regnamespace OR (true");
+		appendSelfContainedNamespaceFilter(query, "collnamespace");
+		appendPQExpBufferChar(query, ')');
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6620,7 +6670,9 @@ getConversions(Archive *fout)
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, conname, "
 						 "connamespace, "
 						 "conowner "
-						 "FROM pg_conversion");
+						 "FROM pg_conversion WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "connamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6755,7 +6807,9 @@ getOpclasses(Archive *fout)
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, opcmethod, opcname, "
 						 "opcnamespace, "
 						 "opcowner "
-						 "FROM pg_opclass");
+						 "FROM pg_opclass WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "opcnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6820,7 +6874,9 @@ getOpfamilies(Archive *fout)
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, opfmethod, opfname, "
 						 "opfnamespace, "
 						 "opfowner "
-						 "FROM pg_opfamily");
+						 "FROM pg_opfamily WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "opfnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -6916,6 +6972,8 @@ getAggregates(Archive *fout)
 								 "refclassid = 'pg_extension'::regclass AND "
 								 "deptype = 'e')");
 		appendPQExpBufferChar(query, ')');
+		if (dopt->self_contained_schema)
+			appendSelfContainedNamespaceFilter(query, "p.pronamespace");
 	}
 	else
 	{
@@ -6938,6 +6996,8 @@ getAggregates(Archive *fout)
 								 "refclassid = 'pg_extension'::regclass AND "
 								 "deptype = 'e')");
 		appendPQExpBufferChar(query, ')');
+		if (dopt->self_contained_schema)
+			appendSelfContainedNamespaceFilter(query, "p.pronamespace");
 	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
@@ -7090,6 +7150,8 @@ getFuncs(Archive *fout)
 		appendPQExpBufferStr(query,
 							 "\n  OR p.proacl IS DISTINCT FROM pip.initprivs");
 		appendPQExpBufferChar(query, ')');
+		if (dopt->self_contained_schema)
+			appendSelfContainedNamespaceFilter(query, "p.pronamespace");
 	}
 	else
 	{
@@ -7129,6 +7191,8 @@ getFuncs(Archive *fout)
 								 "refclassid = 'pg_extension'::regclass AND "
 								 "deptype = 'e')");
 		appendPQExpBufferChar(query, ')');
+		if (dopt->self_contained_schema)
+			appendSelfContainedNamespaceFilter(query, "p.pronamespace");
 	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
@@ -7488,8 +7552,10 @@ getTables(Archive *fout, int *numTables)
 						 CppAsString2(RELKIND_MATVIEW) ", "
 						 CppAsString2(RELKIND_FOREIGN_TABLE) ", "
 						 CppAsString2(RELKIND_PARTITIONED_TABLE) ", "
-						 CppAsString2(RELKIND_PROPGRAPH) ")\n"
-						 "ORDER BY c.oid");
+						 CppAsString2(RELKIND_PROPGRAPH) ")\n");
+	if (dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "c.relnamespace");
+	appendPQExpBufferStr(query, "\nORDER BY c.oid");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -7830,7 +7896,13 @@ getInherits(Archive *fout, int *numInherits)
 	int			i_inhparent;
 
 	/* find all the inheritance information */
-	appendPQExpBufferStr(query, "SELECT inhrelid, inhparent FROM pg_inherits");
+	appendPQExpBufferStr(query, "SELECT i.inhrelid, i.inhparent FROM pg_inherits i");
+	if (fout->dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query,
+							 " JOIN pg_class c ON c.oid = i.inhrelid WHERE true");
+		appendSelfContainedNamespaceFilter(query, "c.relnamespace");
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -7904,6 +7976,13 @@ getPartitioningInfo(Archive *fout)
 						 "WHERE opcname = 'enum_ops' "
 						 "AND opcnamespace = 'pg_catalog'::regnamespace "
 						 "AND amname = 'hash') = ANY(partclass)");
+	if (fout->dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query,
+							 " AND partrelid IN (SELECT oid FROM pg_class WHERE true");
+		appendSelfContainedNamespaceFilter(query, "relnamespace");
+		appendPQExpBufferChar(query, ')');
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -8332,6 +8411,11 @@ getExtendedStatistics(Archive *fout)
 		appendPQExpBufferStr(query, "SELECT tableoid, oid, stxname, "
 							 "stxnamespace, stxowner, stxrelid, stxstattarget "
 							 "FROM pg_catalog.pg_statistic_ext");
+	if (fout->dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query, " WHERE true");
+		appendSelfContainedNamespaceFilter(query, "stxnamespace");
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -8695,11 +8779,17 @@ getRules(Archive *fout)
 	int			i_ev_enabled;
 
 	appendPQExpBufferStr(query, "SELECT "
-						 "tableoid, oid, rulename, "
-						 "ev_class AS ruletable, ev_type, is_instead, "
-						 "ev_enabled "
-						 "FROM pg_rewrite "
-						 "ORDER BY oid");
+						 "r.tableoid, r.oid, r.rulename, "
+						 "r.ev_class AS ruletable, r.ev_type, r.is_instead, "
+						 "r.ev_enabled "
+						 "FROM pg_rewrite r ");
+	if (fout->dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query,
+							 "JOIN pg_class c ON c.oid = r.ev_class WHERE true");
+		appendSelfContainedNamespaceFilter(query, "c.relnamespace");
+	}
+	appendPQExpBufferStr(query, " ORDER BY r.oid");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -10285,7 +10375,9 @@ getTSParsers(Archive *fout)
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, prsname, prsnamespace, "
 						 "prsstart::oid, prstoken::oid, "
 						 "prsend::oid, prsheadline::oid, prslextype::oid "
-						 "FROM pg_ts_parser");
+						 "FROM pg_ts_parser WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "prsnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -10352,7 +10444,9 @@ getTSDictionaries(Archive *fout)
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, dictname, "
 						 "dictnamespace, dictowner, "
 						 "dicttemplate, dictinitoption "
-						 "FROM pg_ts_dict");
+						 "FROM pg_ts_dict WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "dictnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -10416,7 +10510,9 @@ getTSTemplates(Archive *fout)
 
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, tmplname, "
 						 "tmplnamespace, tmplinit::oid, tmpllexize::oid "
-						 "FROM pg_ts_template");
+						 "FROM pg_ts_template WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "tmplnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -10475,7 +10571,9 @@ getTSConfigurations(Archive *fout)
 
 	appendPQExpBufferStr(query, "SELECT tableoid, oid, cfgname, "
 						 "cfgnamespace, cfgowner, cfgparser "
-						 "FROM pg_ts_config");
+						 "FROM pg_ts_config WHERE true");
+	if (fout->dopt->self_contained_schema)
+		appendSelfContainedNamespaceFilter(query, "cfgnamespace");
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -10739,6 +10837,12 @@ getDefaultACLs(Archive *fout)
 						 "THEN 's'::\"char\" ELSE defaclobjtype END, "
 						 "defaclrole) ELSE '{}' END AS acldefault "
 						 "FROM pg_default_acl");
+	if (dopt->self_contained_schema)
+	{
+		appendPQExpBufferStr(query, " WHERE defaclnamespace = 0 OR (true");
+		appendSelfContainedNamespaceFilter(query, "defaclnamespace");
+		appendPQExpBufferChar(query, ')');
+	}
 
 	res = ExecuteSqlQuery(fout, query->data, PGRES_TUPLES_OK);
 
@@ -20468,6 +20572,7 @@ processExtensionTables(Archive *fout, ExtensionInfo extinfo[],
 static void
 getDependencies(Archive *fout)
 {
+	DumpOptions *dopt = fout->dopt;
 	PQExpBuffer query;
 	PGresult   *res;
 	int			ntups,
@@ -20483,6 +20588,40 @@ getDependencies(Archive *fout)
 	pg_log_info("reading dependency data");
 
 	query = createPQExpBuffer();
+	if (dopt->self_contained_schema)
+	{
+		DumpableObject **dobjs;
+		int			numObjs;
+		bool		have_values = false;
+
+		getDumpableObjects(&dobjs, &numObjs);
+		appendPQExpBufferStr(query,
+							 "WITH pg_dump_self_contained_objects(classid, objid) AS MATERIALIZED (");
+		for (i = 0; i < numObjs; i++)
+		{
+			DumpableObject *obj = dobjs[i];
+
+			if (obj->catId.tableoid == 0 || obj->catId.oid == 0)
+				continue;
+
+			if (!have_values)
+			{
+				appendPQExpBufferStr(query, "VALUES ");
+				have_values = true;
+			}
+			else
+				appendPQExpBufferStr(query, ", ");
+			appendPQExpBuffer(query, "('%u'::oid, '%u'::oid)",
+							  obj->catId.tableoid, obj->catId.oid);
+		}
+
+		if (!have_values)
+			appendPQExpBufferStr(query,
+							 "SELECT NULL::oid, NULL::oid WHERE false");
+
+		appendPQExpBufferStr(query, ")\n");
+		free(dobjs);
+	}
 
 	/*
 	 * Messy query to collect the dependency data we need.  Note that we
@@ -20496,6 +20635,11 @@ getDependencies(Archive *fout)
 						 "classid, objid, refclassid, refobjid, deptype "
 						 "FROM pg_depend "
 						 "WHERE deptype != 'p' AND deptype != 'e'\n");
+	if (dopt->self_contained_schema)
+		appendPQExpBufferStr(query,
+							 "AND EXISTS (SELECT 1 FROM pg_dump_self_contained_objects o "
+							 "WHERE o.classid = pg_depend.classid "
+							 "AND o.objid = pg_depend.objid)\n");
 
 	/*
 	 * Since we don't treat pg_amop entries as separate DumpableObjects, we
@@ -20513,6 +20657,11 @@ getDependencies(Archive *fout)
 						 "WHERE deptype NOT IN ('p', 'e', 'i') AND "
 						 "classid = 'pg_amop'::regclass AND objid = o.oid "
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amopfamily = refobjid)\n");
+	if (dopt->self_contained_schema)
+		appendPQExpBufferStr(query,
+							 "AND EXISTS (SELECT 1 FROM pg_dump_self_contained_objects sc "
+							 "WHERE sc.classid = 'pg_opfamily'::regclass "
+							 "AND sc.objid = o.amopfamily)\n");
 
 	/* Likewise for pg_amproc entries */
 	appendPQExpBufferStr(query, "UNION ALL\n"
@@ -20521,6 +20670,11 @@ getDependencies(Archive *fout)
 						 "WHERE deptype NOT IN ('p', 'e', 'i') AND "
 						 "classid = 'pg_amproc'::regclass AND objid = p.oid "
 						 "AND NOT (refclassid = 'pg_opfamily'::regclass AND amprocfamily = refobjid)\n");
+	if (dopt->self_contained_schema)
+		appendPQExpBufferStr(query,
+							 "AND EXISTS (SELECT 1 FROM pg_dump_self_contained_objects sc "
+							 "WHERE sc.classid = 'pg_opfamily'::regclass "
+							 "AND sc.objid = p.amprocfamily)\n");
 
 	/*
 	 * Translate dependencies of pg_propgraph_element entries into
@@ -20532,6 +20686,11 @@ getDependencies(Archive *fout)
 							 "FROM pg_depend d, pg_propgraph_element pge "
 							 "WHERE deptype NOT IN ('p', 'e', 'i') AND "
 							 "classid = 'pg_propgraph_element'::regclass AND objid = pge.oid\n");
+	if (fout->remoteVersion >= 190000 && dopt->self_contained_schema)
+		appendPQExpBufferStr(query,
+							 "AND EXISTS (SELECT 1 FROM pg_dump_self_contained_objects o "
+							 "WHERE o.classid = 'pg_class'::regclass "
+							 "AND o.objid = pge.pgepgid)\n");
 
 	/* Sort the output for efficiency below */
 	appendPQExpBufferStr(query, "ORDER BY 1,2");
